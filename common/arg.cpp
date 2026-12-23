@@ -3122,6 +3122,34 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ));
     add_opt(common_arg(
+        {"--engram-graft"}, "FNAME",
+        "path to Layer-1 Sparse Engram Graft sidecar GGUF (converted via convert_engram_graft_to_gguf.py)",
+        [](common_params & params, const std::string & value) {
+            params.engram_graft_path = value;
+        }
+    ).set_env("LLAMA_ARG_ENGRAM_GRAFT"));
+    add_opt(common_arg(
+        {"--engram-table", "--engram-tables"}, "PATH",
+        "path to DeepSeek-V4.1 Layer-1 FP8 safetensors shard or tables directory",
+        [](common_params & params, const std::string & value) {
+            params.engram_table_path = value;
+        }
+    ).set_env("LLAMA_ARG_ENGRAM_TABLE"));
+    add_opt(common_arg(
+        {"--engram-alpha", "--engram-graft-alpha"}, "FLOAT",
+        "scale factor for Layer-1 Engram graft injection (0.0 = bit-exact off-switch, default: 1.0)",
+        [](common_params & params, const std::string & value) {
+            params.engram_graft_alpha = std::stof(value);
+        }
+    ).set_env("LLAMA_ARG_ENGRAM_ALPHA"));
+    add_opt(common_arg(
+        {"--engram-cache-mb"}, "N",
+        "in-RAM LRU row cache size in MiB for Layer-1 Engram positioned reads (default: 512)",
+        [](common_params & params, int value) {
+            params.engram_cache_mb = value < 0 ? 0u : (uint32_t) value;
+        }
+    ).set_env("LLAMA_ARG_ENGRAM_CACHE_MB"));
+    add_opt(common_arg(
         {"-a", "--alias"}, "STRING",
         "set model name aliases, comma-separated (to be used by API)",
         [](common_params & params, const std::string & value) {

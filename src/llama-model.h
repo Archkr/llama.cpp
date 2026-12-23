@@ -18,6 +18,7 @@ struct llama_cparams;
 struct llama_ubatch;
 struct llama_model_loader;
 struct llama_model;
+struct llama_engram_graft;
 
 // available models
 enum llm_type {
@@ -1020,6 +1021,10 @@ struct llama_model {
 
     // for keeping track of associated LoRA adapters
     std::unordered_set<llama_adapter_lora *> loras;
+
+    // optional Layer-1 Sparse Engram Graft sidecar adapter (e.g. Muse-Glimmer + DeepSeek-V4.1 L1)
+    std::unique_ptr<llama_engram_graft> engram_graft;
+    bool has_engram_graft() const;
 
     // which tensors can be prefetched - driven by TENSOR_READ_LAZY
     std::unordered_set<const ggml_tensor *> can_prefetch;

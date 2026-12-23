@@ -2273,8 +2273,8 @@ void llama_kv_cache::set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool
 }
 
 bool llama_kv_cache::has_cell_ext() const {
-    // M-RoPE needs the 2D position, the PLE / Engram n-gram hashes need the token id
-    return hparams.n_pos_per_embd() > 1 || hparams.ple_n_heads > 0;
+    // M-RoPE needs the 2D position, the PLE / Engram n-gram hashes and Engram graft need the token id
+    return hparams.n_pos_per_embd() > 1 || hparams.ple_n_heads > 0 || model.has_engram_graft();
 }
 
 void llama_kv_cache::set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const {
@@ -2348,6 +2348,18 @@ void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, st
             res[i*n + j] = v_cells[seq_to_stream[seq_id]].seq_pos_tok_le(seq_id, p);
         }
     }
+}
+
+void llama_kv_cache::get_seq_prev_tokens(llama_seq_id seq_id, llama_pos pos_before, uint32_t max_tokens, std::vector<llama_token> & res) const {
+    res.clear();
+    if (seq_id < 0 || seq_id >= (llama_seq_id) seq_to_stream.size()) {
+        return;
+    }
+    const uint32_t s = seq_to_stream[seq_id];
+    if (s >= v_cells.size()) {
+        return;
+    }
+    v_cells[s].seq_pos_prev_tokens(seq_id, pos_before, max_tokens, res);
 }
 
 void llama_kv_cache::get_cells_in_pos_range(
@@ -3433,4 +3445,8 @@ void llama_kv_cache_context::set_input_relative_pos(ggml_tensor * dst, const lla
 
 void llama_kv_cache_context::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {
     kv->get_prev_tokens(ubatch, n, res);
+}
+
+void llama_kv_cache_context::get_seq_prev_tokens(llama_seq_id seq_id, llama_pos pos_before, uint32_t max_tokens, std::vector<llama_token> & res) const {
+    kv->get_seq_prev_tokens(seq_id, pos_before, max_tokens, res);
 }

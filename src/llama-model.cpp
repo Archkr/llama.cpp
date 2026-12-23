@@ -1,5 +1,7 @@
 #include "llama-model.h"
 
+#include "llama-engram-graft.h"
+
 #include "llama-arch.h"
 #include "llama-ext.h"
 #include "llama-hparams.h"
@@ -1592,6 +1594,10 @@ llama_model::~llama_model() {
     for (auto * lora : loras) {
         delete lora;
     }
+}
+
+bool llama_model::has_engram_graft() const {
+    return engram_graft != nullptr;
 }
 
 void llama_model_base::load_stats(llama_model_loader & ml) {

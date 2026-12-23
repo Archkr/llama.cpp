@@ -410,6 +410,25 @@ public:
         return ext[(--it)->second].tok;
     }
 
+    // collect up to max_tokens tokens for seq_id with position strictly less than pos_before (chronological order)
+    void seq_pos_prev_tokens(llama_seq_id seq_id, llama_pos pos_before, uint32_t max_tokens, std::vector<llama_token> & out) const {
+        assert(seq_id >= 0);
+        assert(seq_id < LLAMA_MAX_SEQ);
+
+        out.clear();
+        if (max_tokens == 0 || pos_before <= 0) {
+            return;
+        }
+
+        const auto & sp = seq_pos[seq_id];
+        auto it = sp.lower_bound({ pos_before, 0 });
+        while (it != sp.begin() && out.size() < max_tokens) {
+            --it;
+            out.push_back(ext[it->second].tok);
+        }
+        std::reverse(out.begin(), out.end());
+    }
+
     // note: call only if the cell is not empty and the seq_id is not in the cell
     void seq_add(uint32_t i, llama_seq_id seq_id) {
         assert(i < pos.size());

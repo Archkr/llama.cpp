@@ -788,6 +788,24 @@ extern "C" {
                          int32_t   il_start,
                          int32_t   il_end);
 
+    // Load a clean-room Layer-1 Sparse Engram Graft sidecar GGUF + external Layer-1 FP8 safetensors shard
+    // onto an existing base model (e.g. Muse-Glimmer-1.5-30B INT4 GGUF).
+    // Must be called before llama_init_from_model() so KV cache state save/restore retains token-ID history.
+    // Returns 0 on success, -1 on failure.
+    LLAMA_API int32_t llama_model_load_engram_graft(
+            struct llama_model * model,
+            const char         * path_graft_gguf,
+            const char         * path_table_or_dir,
+            float                alpha,
+            uint32_t             cache_mb);
+
+    // Adjust the Engram graft blend scale at runtime (0.0 = bit-exact off-switch, 1.0 = full).
+    LLAMA_API void llama_model_set_engram_graft_alpha(
+            struct llama_model * model,
+            float                alpha);
+
+    LLAMA_API bool llama_model_has_engram_graft(const struct llama_model * model);
+
     //
     // Memory
     //

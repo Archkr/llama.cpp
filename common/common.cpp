@@ -1870,6 +1870,20 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         pimpl->lora.emplace_back(std::move(lora)); // copy to list of loaded adapters
     }
 
+    // load optional Layer-1 Sparse Engram Graft BEFORE llama_init_from_model() so KV cache enables token-ID history
+    if (!params.engram_graft_path.empty()) {
+        if (llama_model_load_engram_graft(
+                model,
+                params.engram_graft_path.c_str(),
+                params.engram_table_path.c_str(),
+                params.engram_graft_alpha,
+                params.engram_cache_mb) != 0) {
+            COM_ERR("failed to load engram graft '%s' (table='%s')\n",
+                    params.engram_graft_path.c_str(), params.engram_table_path.c_str());
+            return;
+        }
+    }
+
     // updates params.sampling
     // TODO: fix naming
     common_init_sampler_from_model(model, params.sampling);

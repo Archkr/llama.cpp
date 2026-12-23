@@ -1,4 +1,118 @@
 #include "models.h"
+#include "llama-engram-graft.h"
+#include "llama-kv-cache-iswa.h"
+
+#include <unordered_map>
+#include <vector>
+
+namespace {
+
+// CPU-side input builder for the Layer-1 Sparse Engram Graft:
+// reconstructs each sequence's causal UTF-8 suffix window from the base KV cache,
+// tokenizes with DeepSeek-V4.1 donor vocab, hashes 24 heads, gathers + dequantizes
+// FP8 E4M3+UE8M0 rows via positioned I/O + LRU cache, and uploads only [d_engram, n_tokens] F32.
+class llm_graph_input_engram_graft : public llm_graph_input_i {
+public:
+    llm_graph_input_engram_graft(
+            llama_engram_graft *             graft,
+            const llama_kv_cache_context *   kv_base,
+            int64_t                          n_tokens,
+            float                            built_alpha) :
+        graft(graft),
+        kv_base(kv_base),
+        n_tokens(n_tokens),
+        built_alpha(built_alpha) {}
+
+    void set_input(const llama_ubatch * ubatch) override {
+        if (!t_engram || !t_valid) {
+            return;
+        }
+        const int64_t d_engram = (int64_t) graft->d_engram;
+        const uint32_t nt      = ubatch->n_tokens;
+
+        std::vector<float> e_buf((size_t) nt * (size_t) d_engram, 0.0f);
+        std::vector<float> v_buf((size_t) nt, 0.0f);
+
+        if (ubatch->token && graft->alpha != 0.0f && graft->table.is_open()) {
+            struct seq_state {
+                llama_engram_utf8_bridge bridge;
+                llama_pos                last_pos = -2;
+                bool                     inited   = false;
+            };
+            std::unordered_map<llama_seq_id, seq_state> seq_states;
+            std::vector<llama_token> prev_toks;
+            // 256 committed UTF-8 bytes take at most 256 non-special tokens; 320 covers extra special tokens too
+            const uint32_t max_hist = graft->max_bytes + 64u;
+
+            for (uint32_t i = 0; i < nt; ++i) {
+                const bool is_embd = ubatch->is_mixed() && ubatch->type[i];
+                if (is_embd) {
+                    v_buf[i] = 0.0f;
+                    continue;
+                }
+
+                const llama_seq_id seq_id = ubatch->seq_id[i][0];
+                const llama_pos    pos    = ubatch->pos[i];
+
+                auto & st = seq_states[seq_id];
+                if (!st.inited || pos != st.last_pos + 1) {
+                    st.bridge = llama_engram_utf8_bridge(graft->max_bytes);
+                    st.inited = true;
+
+                    if (kv_base && pos > 0) {
+                        kv_base->get_seq_prev_tokens(seq_id, pos, max_hist, prev_toks);
+                        for (llama_token pt : prev_toks) {
+                            if (pt == graft->recipient_bos_id || pt < 0 || (size_t) pt >= graft->recipient_id2b.size()) {
+                                continue;
+                            }
+                            const std::string & raw = graft->recipient_id2b[(size_t) pt];
+                            if (!raw.empty()) {
+                                st.bridge.step(reinterpret_cast<const uint8_t *>(raw.data()), raw.size());
+                            }
+                        }
+                    }
+                }
+
+                if (graft->step_and_gather(st.bridge, ubatch->token[i], e_buf.data() + (size_t) i * (size_t) d_engram)) {
+                    v_buf[i] = 1.0f;
+                }
+                st.last_pos = pos;
+            }
+        }
+
+        if (t_engram && t_engram->buffer) {
+            ggml_backend_tensor_set(t_engram, e_buf.data(), 0, e_buf.size() * sizeof(float));
+        }
+        if (t_valid && t_valid->buffer) {
+            ggml_backend_tensor_set(t_valid, v_buf.data(), 0, v_buf.size() * sizeof(float));
+        }
+    }
+
+    bool can_reuse(const llm_graph_params & params) override {
+        if ((int64_t) params.ubatch.n_tokens != n_tokens) {
+            return false;
+        }
+        const auto * g = params.model ? params.model->engram_graft.get() : nullptr;
+        if (g != graft) {
+            return false;
+        }
+        if (!g || g->alpha != built_alpha) {
+            return false;
+        }
+        return true;
+    }
+
+    ggml_tensor * t_engram = nullptr; // F32 [d_engram, n_tokens]
+    ggml_tensor * t_valid  = nullptr; // F32 [1, n_tokens]
+
+private:
+    llama_engram_graft *           graft;
+    const llama_kv_cache_context * kv_base;
+    int64_t                        n_tokens;
+    float                          built_alpha;
+};
+
+} // namespace
 
 void llama_model_muse_glimmer::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
@@ -74,9 +188,40 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
     auto * inp_attn = build_attn_inp_kv_iswa();
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
+    // Optional Layer-1 Sparse Engram Graft sidecar adapter (alpha == 0.0 skips all graph nodes for bit-exact parity)
+    llama_engram_graft * engram_graft = model.engram_graft.get();
+    ggml_tensor * engram_rows  = nullptr;
+    ggml_tensor * engram_valid = nullptr;
+    if (engram_graft != nullptr) {
+        const auto * mctx_iswa = static_cast<const llama_kv_cache_iswa_context *>(mctx);
+        const auto * kv_base   = mctx_iswa ? mctx_iswa->get_base() : nullptr;
+
+        auto inp_engram = std::make_unique<llm_graph_input_engram_graft>(
+                engram_graft, kv_base, n_tokens, engram_graft->alpha);
+
+        if (engram_graft->alpha != 0.0f) {
+            engram_rows = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, engram_graft->d_engram, n_tokens);
+            ggml_set_name(engram_rows, "engram_graft_rows");
+            ggml_set_input(engram_rows);
+
+            engram_valid = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, n_tokens);
+            ggml_set_name(engram_valid, "engram_graft_valid");
+            ggml_set_input(engram_valid);
+
+            inp_engram->t_engram = engram_rows;
+            inp_engram->t_valid  = engram_valid;
+        }
+        res->add_input(std::move(inp_engram));
+    }
+
     const float kq_scale = 1.0f / sqrtf(float(n_embd_head));
 
     for (int il = 0; il < n_layer; ++il) {
+        if (engram_graft != nullptr && engram_rows != nullptr && il == (int) engram_graft->insertion_layer) {
+            inpL = engram_graft->build_graph(ctx0, inpL, engram_rows, engram_valid);
+            cb(inpL, "engram_graft_out", il);
+        }
+
         // expose per-layer residual for speculative drafts (see LLM_KV_TARGET_LAYERS).
         res->t_layer_inp[il] = inpL;
 

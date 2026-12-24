@@ -1882,6 +1882,9 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
                     params.engram_graft_path.c_str(), params.engram_table_path.c_str());
             return;
         }
+        if (params.engram_preload_scales && llama_model_engram_preload_scales(model) != 0) {
+            COM_WRN("%s", "failed to preload Engram scale table into RAM; falling back to positioned reads\n");
+        }
     }
 
     // updates params.sampling

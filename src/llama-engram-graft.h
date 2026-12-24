@@ -6,11 +6,14 @@
 #include "ggml-cpp.h"
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -41,6 +44,41 @@ struct llama_engram_utf8_bridge {
 };
 
 //
+// Lightweight persistent worker pool for parallel donor BPE tokenization and high-QD positioned I/O.
+//
+class llama_engram_pool {
+public:
+    llama_engram_pool() = default;
+    ~llama_engram_pool() { stop(); }
+
+    llama_engram_pool(const llama_engram_pool &) = delete;
+    llama_engram_pool & operator=(const llama_engram_pool &) = delete;
+
+    // Total parallelism = n_threads (spawns n_threads - 1 background workers; calling thread also participates).
+    void start(uint32_t n_threads);
+    void stop();
+
+    uint32_t num_threads() const { return (uint32_t) workers.size() + 1u; }
+
+    void parallel_for(size_t n_items, const std::function<void(size_t)> & fn);
+
+private:
+    std::mutex              call_mtx;
+    std::mutex              mtx;
+    std::condition_variable cv_work;
+    std::condition_variable cv_done;
+    std::vector<std::thread> workers;
+
+    bool                                stopping       = false;
+    uint64_t                            job_gen        = 0;
+    size_t                              job_n          = 0;
+    const std::function<void(size_t)> * job_fn         = nullptr;
+    std::atomic<size_t>                 next_idx{0};
+    uint32_t                            active_workers = 0;
+    uint32_t                            done_workers   = 0;
+};
+
+//
 // Positioned-I/O FP8 E4M3 + UE8M0 Layer-1 Engram table reader with a fixed-size in-RAM LRU RowCache.
 // Uses ReadFile+OVERLAPPED on Windows and pread on POSIX to avoid OS mmap standby bloat on ~95 GiB shards.
 //
@@ -63,6 +101,10 @@ public:
     void open(const std::string & path_or_dir, uint64_t expected_min_rows, uint32_t cache_mb);
     void close();
 
+    // Optionally preload the ~2.86 GiB UE8M0 scale table sequentially into host RAM (halves disk IOPS per miss).
+    bool preload_scales();
+    bool has_preloaded_scales() const { return !preloaded_scales.empty(); }
+
     bool is_open() const;
     uint64_t n_rows() const { return total_rows; }
     const std::string & file_path() const { return resolved_path; }
@@ -73,6 +115,20 @@ public:
     // Gather 24 head rows into out_6144 (shape [6144]).
     bool gather_6144(const int32_t hids[NUM_HEADS], float * out_6144);
 
+    // Parallel, batch-deduplicated, offset-sorted gather for n_tokens x 24 heads (used for both prefill and decode).
+    void gather_batch(
+        const int32_t * all_hids,    // [n_tokens * 24]
+        const uint8_t * valid_flags, // [n_tokens]
+        uint32_t        n_tokens,
+        float *         e_buf,       // [n_tokens * 6144]
+        float *         v_buf);      // [n_tokens]
+
+    // Expose worker pool so llama_engram_graft can parallelize donor BPE tokenization too.
+    void parallel_for(size_t n_items, const std::function<void(size_t)> & fn) {
+        pool.parallel_for(n_items, fn);
+    }
+    uint32_t num_io_threads() const { return pool.num_threads(); }
+
     // Public LUT helpers (also used by parity tests).
     static void init_luts(float e4_lut[256], float e8_lut[256]);
 
@@ -82,6 +138,7 @@ public:
 
 private:
     bool read_at(uint64_t offset, void * dst, size_t nbytes) const;
+    bool read_and_dequant_uncached(uint64_t row_id, float out_256[ROW_DIM]) const;
 
     struct lru_node {
         uint64_t row_id = UINT64_MAX;
@@ -106,6 +163,12 @@ private:
 #else
     int file_fd = -1;
 #endif
+
+    // Optional full UE8M0 scale table in RAM (total_rows * 8 bytes, ~2.86 GiB)
+    std::vector<uint8_t> preloaded_scales;
+
+    // Persistent worker pool for parallel BPE hashing + parallel pread()
+    llama_engram_pool pool;
 
     // Fixed-capacity flat LRU row cache (zero heap allocs per miss)
     mutable std::mutex cache_mtx;
@@ -168,6 +231,7 @@ struct llama_engram_graft {
     mutable double     dbg_sum_g     = 0.0;
     mutable float      dbg_max_g     = 0.0f;
     mutable uint64_t   dbg_since_log = 0;
+    mutable std::atomic<float> last_gather_ms{0.0f};
 
     // Adapter weight tensors placed on target layer's backend buffer (GPU or CPU)
     ggml_context_ptr        ctx;
@@ -213,6 +277,12 @@ struct llama_engram_graft {
         float *                    out_6144,
         std::vector<llama_token> * donor_ids_out = nullptr,
         int32_t *                  hids_out      = nullptr);
+
+    // Parallel batch donor-tokenize, hash, dedup, offset-sorted pread(), and gather for a ubatch of UTF-8 windows.
+    void gather_batch(
+        const std::vector<std::string> & windows,
+        float *                          e_buf,  // [windows.size() * d_engram]
+        float *                          v_buf); // [windows.size()]
 
     // Build Layer-1 residual injection graph nodes:
     //   h_resid: [d_model, n_tokens] (residual stream to update; may include Layer-0 LoRA)

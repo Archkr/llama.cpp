@@ -3150,6 +3150,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_ENGRAM_CACHE_MB"));
     add_opt(common_arg(
+        {"--engram-preload-scales"},
+        "preload the ~2.86 GiB Layer-1 Engram UE8M0 scale table into host RAM to halve disk reads per miss",
+        [](common_params & params) {
+            params.engram_preload_scales = true;
+        }
+    ).set_env("LLAMA_ARG_ENGRAM_PRELOAD_SCALES"));
+    add_opt(common_arg(
         {"-a", "--alias"}, "STRING",
         "set model name aliases, comma-separated (to be used by API)",
         [](common_params & params, const std::string & value) {

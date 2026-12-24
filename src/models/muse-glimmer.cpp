@@ -79,10 +79,11 @@ public:
             // 256 committed UTF-8 bytes take at most 256 non-special tokens; 320 covers extra special tokens too
             const uint32_t max_hist = graft->max_bytes + 64u;
 
+            // Phase 1: fast sequential causal UTF-8 suffix bridge across the ubatch
+            std::vector<std::string> windows(nt);
             for (uint32_t i = 0; i < nt; ++i) {
                 const bool is_embd = ubatch->is_mixed() && ubatch->type[i];
                 if (is_embd || !ubatch->seq_id[i] || ubatch->n_seq_id[i] <= 0) {
-                    v_buf[i] = 0.0f;
                     continue;
                 }
 
@@ -108,11 +109,22 @@ public:
                     }
                 }
 
-                if (graft->step_and_gather(st.bridge, ubatch->token[i], e_buf.data() + (size_t) i * (size_t) d_engram)) {
-                    v_buf[i] = 1.0f;
+                const llama_token tid = ubatch->token[i];
+                if (tid != graft->recipient_bos_id && tid >= 0 && (size_t) tid < graft->recipient_id2b.size()) {
+                    const std::string & raw = graft->recipient_id2b[(size_t) tid];
+                    if (!raw.empty()) {
+                        const std::string_view win = st.bridge.step(
+                                reinterpret_cast<const uint8_t *>(raw.data()), raw.size());
+                        if (!win.empty()) {
+                            windows[i].assign(win.data(), win.size());
+                        }
+                    }
                 }
                 st.last_pos = pos;
             }
+
+            // Phase 2+3: parallel donor BPE tokenization + 24-head hashing + deduped offset-sorted parallel pread()
+            graft->gather_batch(windows, e_buf.data(), v_buf.data());
         }
 
         if (t_engram && t_engram->buffer) {

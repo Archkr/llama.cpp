@@ -804,6 +804,10 @@ extern "C" {
             struct llama_model * model,
             float                alpha);
 
+    // Preload the ~2.86 GiB FP8 UE8M0 scale table into host RAM to halve random disk reads per miss.
+    // Returns 0 on success, -1 on failure.
+    LLAMA_API int32_t llama_model_engram_preload_scales(struct llama_model * model);
+
     LLAMA_API bool llama_model_has_engram_graft(const struct llama_model * model);
 
     //

@@ -449,6 +449,118 @@ static std::string resolve_table_file_path(const std::string & path_or_dir) {
 } // namespace
 
 //
+// llama_engram_pool
+//
+
+void llama_engram_pool::start(uint32_t n_threads) {
+    stop();
+    if (n_threads <= 1) {
+        return;
+    }
+    const uint32_t n_workers = n_threads - 1u;
+    workers.reserve(n_workers);
+    for (uint32_t w = 0; w < n_workers; ++w) {
+        workers.emplace_back([this]() {
+            uint64_t my_gen = 0;
+            while (true) {
+                size_t n_local = 0;
+                const std::function<void(size_t)> * fn_local = nullptr;
+                {
+                    std::unique_lock<std::mutex> lock(mtx);
+                    cv_work.wait(lock, [&]() { return stopping || job_gen != my_gen; });
+                    if (stopping) {
+                        return;
+                    }
+                    my_gen   = job_gen;
+                    n_local  = job_n;
+                    fn_local = job_fn;
+                }
+
+                while (true) {
+                    const size_t i = next_idx.fetch_add(1, std::memory_order_relaxed);
+                    if (i >= n_local) {
+                        break;
+                    }
+                    (*fn_local)(i);
+                }
+
+                {
+                    std::lock_guard<std::mutex> lock(mtx);
+                    ++done_workers;
+                    if (done_workers == active_workers) {
+                        cv_done.notify_one();
+                    }
+                }
+            }
+        });
+    }
+}
+
+void llama_engram_pool::stop() {
+    std::lock_guard<std::mutex> call_lock(call_mtx);
+    if (workers.empty()) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(mtx);
+        stopping = true;
+    }
+    cv_work.notify_all();
+    for (auto & t : workers) {
+        if (t.joinable()) {
+            t.join();
+        }
+    }
+    workers.clear();
+    {
+        std::lock_guard<std::mutex> lock(mtx);
+        stopping = false;
+        job_gen  = 0;
+        job_n    = 0;
+        job_fn   = nullptr;
+    }
+}
+
+void llama_engram_pool::parallel_for(size_t n_items, const std::function<void(size_t)> & fn) {
+    if (n_items == 0) {
+        return;
+    }
+    if (n_items == 1 || workers.empty()) {
+        for (size_t i = 0; i < n_items; ++i) {
+            fn(i);
+        }
+        return;
+    }
+
+    std::lock_guard<std::mutex> call_lock(call_mtx);
+    {
+        std::lock_guard<std::mutex> lock(mtx);
+        job_n          = n_items;
+        job_fn         = &fn;
+        next_idx.store(0, std::memory_order_relaxed);
+        active_workers = (uint32_t) workers.size();
+        done_workers   = 0;
+        ++job_gen;
+    }
+    cv_work.notify_all();
+
+    // Calling thread participates alongside workers
+    while (true) {
+        const size_t i = next_idx.fetch_add(1, std::memory_order_relaxed);
+        if (i >= n_items) {
+            break;
+        }
+        fn(i);
+    }
+
+    {
+        std::unique_lock<std::mutex> lock(mtx);
+        cv_done.wait(lock, [&]() { return done_workers == active_workers; });
+        job_fn = nullptr;
+    }
+}
+
+//
 // llama_engram_table_reader
 //
 
@@ -487,6 +599,7 @@ bool llama_engram_table_reader::is_open() const {
 }
 
 void llama_engram_table_reader::close() {
+    pool.stop();
 #ifdef _WIN32
     if (file_handle != nullptr && file_handle != INVALID_HANDLE_VALUE) {
         CloseHandle((HANDLE) file_handle);
@@ -498,6 +611,8 @@ void llama_engram_table_reader::close() {
         file_fd = -1;
     }
 #endif
+    preloaded_scales.clear();
+    preloaded_scales.shrink_to_fit();
     total_rows = 0;
     w_off = 0;
     s_off = 0;
@@ -636,6 +751,12 @@ void llama_engram_table_reader::open(const std::string & path_or_dir, uint64_t e
     w_off = base + w_info.off_lo;
     s_off = base + s_info.off_lo;
 
+#if defined(__linux__)
+    // Disable Linux 128 KiB sequential readahead on the weights table so each 256-byte random pread()
+    // fetches 1 page (4 KiB) instead of 32 pages (32x less NVMe read amplification).
+    (void) ::posix_fadvise(file_fd, (off_t) w_off, (off_t) (total_rows * ROW_DIM), POSIX_FADV_RANDOM);
+#endif
+
     // Initialize fixed-size LRU row cache (each cached F32 row = 256 * 4 = 1024 bytes)
     {
         std::lock_guard<std::mutex> lock(cache_mtx);
@@ -658,8 +779,74 @@ void llama_engram_table_reader::open(const std::string & path_or_dir, uint64_t e
         }
     }
 
-    LLAMA_LOG_INFO("%s: opened Layer-1 Engram shard '%s' (%" PRIu64 " rows, LRU cache = %zu rows / %u MiB)\n",
-            __func__, resolved_path.c_str(), total_rows, max_cache_rows, cache_mb);
+    uint32_t n_threads = std::thread::hardware_concurrency();
+    if (n_threads == 0) {
+        n_threads = 8;
+    }
+    n_threads = std::clamp<uint32_t>(n_threads, 4u, 16u);
+    if (const char * env_thr = std::getenv("LLAMA_ENGRAM_THREADS"); env_thr && env_thr[0] != '\0') {
+        const int v = std::atoi(env_thr);
+        if (v >= 1) {
+            n_threads = std::clamp<uint32_t>((uint32_t) v, 1u, 64u);
+        }
+    }
+    pool.start(n_threads);
+
+    LLAMA_LOG_INFO("%s: opened Layer-1 Engram shard '%s' (%" PRIu64 " rows, LRU cache = %zu rows / %u MiB, io_threads = %u)\n",
+            __func__, resolved_path.c_str(), total_rows, max_cache_rows, cache_mb, pool.num_threads());
+
+    if (const char * env_ps = std::getenv("LLAMA_ENGRAM_PRELOAD_SCALES"); env_ps && std::atoi(env_ps) > 0) {
+        preload_scales();
+    }
+}
+
+bool llama_engram_table_reader::preload_scales() {
+    if (!is_open() || total_rows == 0) {
+        return false;
+    }
+    if (!preloaded_scales.empty()) {
+        return true;
+    }
+
+    const uint64_t nbytes = total_rows * (uint64_t) SCALE_COLS;
+    const int64_t t0 = ggml_time_us();
+
+    try {
+        preloaded_scales.resize((size_t) nbytes);
+    } catch (const std::exception & e) {
+        LLAMA_LOG_ERROR("%s: failed to allocate %.2f MiB for Engram scale table: %s\n",
+                __func__, (double) nbytes / (1024.0 * 1024.0), e.what());
+        preloaded_scales.clear();
+        return false;
+    }
+
+#if defined(__linux__)
+    (void) ::posix_fadvise(file_fd, (off_t) s_off, (off_t) nbytes, POSIX_FADV_SEQUENTIAL);
+#endif
+
+    const size_t chunk_sz = 64ULL * 1024ULL * 1024ULL;
+    uint64_t done = 0;
+    while (done < nbytes) {
+        const size_t cur = (size_t) std::min<uint64_t>(chunk_sz, nbytes - done);
+        if (!read_at(s_off + done, preloaded_scales.data() + done, cur)) {
+            LLAMA_LOG_ERROR("%s: failed reading Engram scale table at offset %" PRIu64 "\n", __func__, done);
+            preloaded_scales.clear();
+            preloaded_scales.shrink_to_fit();
+            return false;
+        }
+        done += cur;
+    }
+
+#if defined(__linux__)
+    // Drop the scale pages from OS page cache so they aren't double-buffered in RAM
+    (void) ::posix_fadvise(file_fd, (off_t) s_off, (off_t) nbytes, POSIX_FADV_DONTNEED);
+#endif
+
+    const double secs = (double) (ggml_time_us() - t0) / 1e6;
+    const double mib  = (double) nbytes / (1024.0 * 1024.0);
+    LLAMA_LOG_INFO("%s: preloaded Layer-1 Engram UE8M0 scales into RAM (%.2f MiB in %.2f s, %.0f MiB/s)\n",
+            __func__, mib, secs, secs > 0.0 ? mib / secs : 0.0);
+    return true;
 }
 
 void llama_engram_table_reader::lru_move_to_front(int32_t slot) {
@@ -709,6 +896,33 @@ int32_t llama_engram_table_reader::lru_evict_or_alloc() {
     return victim;
 }
 
+bool llama_engram_table_reader::read_and_dequant_uncached(uint64_t row_id, float out_256[ROW_DIM]) const {
+    uint8_t w_raw[ROW_DIM];
+    if (!read_at(w_off + row_id * ROW_DIM, w_raw, ROW_DIM)) {
+        return false;
+    }
+
+    uint8_t s_raw_stack[SCALE_COLS];
+    const uint8_t * s_raw = nullptr;
+    if (!preloaded_scales.empty()) {
+        s_raw = preloaded_scales.data() + row_id * SCALE_COLS;
+    } else {
+        if (!read_at(s_off + row_id * SCALE_COLS, s_raw_stack, SCALE_COLS)) {
+            return false;
+        }
+        s_raw = s_raw_stack;
+    }
+
+    for (uint32_t b = 0; b < SCALE_COLS; ++b) {
+        const float sc = e8_lut[s_raw[b]];
+        const uint32_t base = b * BLOCK_SIZE;
+        for (uint32_t j = 0; j < BLOCK_SIZE; ++j) {
+            out_256[base + j] = e4_lut[w_raw[base + j]] * sc;
+        }
+    }
+    return true;
+}
+
 bool llama_engram_table_reader::read_row(uint64_t row_id, float out_256[ROW_DIM]) {
     if (!is_open() || row_id >= total_rows) {
         return false;
@@ -726,19 +940,8 @@ bool llama_engram_table_reader::read_row(uint64_t row_id, float out_256[ROW_DIM]
         }
     }
 
-    uint8_t w_raw[ROW_DIM];
-    uint8_t s_raw[SCALE_COLS];
-    if (!read_at(w_off + row_id * ROW_DIM, w_raw, ROW_DIM) ||
-        !read_at(s_off + row_id * SCALE_COLS, s_raw, SCALE_COLS)) {
+    if (!read_and_dequant_uncached(row_id, out_256)) {
         return false;
-    }
-
-    for (uint32_t b = 0; b < SCALE_COLS; ++b) {
-        const float sc = e8_lut[s_raw[b]];
-        const uint32_t base = b * BLOCK_SIZE;
-        for (uint32_t j = 0; j < BLOCK_SIZE; ++j) {
-            out_256[base + j] = e4_lut[w_raw[base + j]] * sc;
-        }
     }
 
     stat_misses.fetch_add(1, std::memory_order_relaxed);
@@ -761,15 +964,166 @@ bool llama_engram_table_reader::read_row(uint64_t row_id, float out_256[ROW_DIM]
 }
 
 bool llama_engram_table_reader::gather_6144(const int32_t hids[NUM_HEADS], float * out_6144) {
-    for (uint32_t h = 0; h < NUM_HEADS; ++h) {
-        if (hids[h] < 0) {
-            return false;
+    uint8_t valid_flag = 1;
+    float   v_out      = 0.0f;
+    gather_batch(hids, &valid_flag, 1, out_6144, &v_out);
+    return v_out > 0.0f;
+}
+
+void llama_engram_table_reader::gather_batch(
+        const int32_t * all_hids,
+        const uint8_t * valid_flags,
+        uint32_t        n_tokens,
+        float *         e_buf,
+        float *         v_buf) {
+    if (!is_open() || n_tokens == 0) {
+        return;
+    }
+
+    struct pending_copy {
+        uint32_t tok_idx;
+        uint32_t head_idx;
+        uint32_t miss_idx;
+    };
+
+    std::vector<uint8_t>      tok_ok(n_tokens, 0);
+    std::vector<uint64_t>     miss_rows;
+    std::vector<pending_copy> pending;
+    std::unordered_map<uint64_t, uint32_t> miss_to_idx;
+
+    const size_t est_lookups = (size_t) n_tokens * NUM_HEADS;
+    miss_rows.reserve(std::min<size_t>(est_lookups, 16384));
+    pending.reserve(est_lookups);
+    miss_to_idx.reserve(std::min<size_t>(est_lookups, 16384));
+
+    uint64_t batch_hits = 0;
+
+    // 1. Validate head IDs, copy LRU cache hits under a single lock, and deduplicate misses across the whole ubatch
+    {
+        std::unique_lock<std::mutex> lock(cache_mtx, std::defer_lock);
+        if (max_cache_rows > 0) {
+            lock.lock();
         }
-        if (!read_row((uint64_t) hids[h], out_6144 + (size_t) h * ROW_DIM)) {
-            return false;
+
+        for (uint32_t i = 0; i < n_tokens; ++i) {
+            if (!valid_flags[i]) {
+                continue;
+            }
+            const int32_t * hids = all_hids + (size_t) i * NUM_HEADS;
+            bool heads_valid = true;
+            for (uint32_t h = 0; h < NUM_HEADS; ++h) {
+                if (hids[h] < 0 || (uint64_t) hids[h] >= total_rows) {
+                    heads_valid = false;
+                    break;
+                }
+            }
+            if (!heads_valid) {
+                continue;
+            }
+            tok_ok[i] = 1;
+
+            float * tok_out = e_buf + (size_t) i * GATHER_DIM;
+            for (uint32_t h = 0; h < NUM_HEADS; ++h) {
+                const uint64_t row_id = (uint64_t) hids[h];
+                if (max_cache_rows > 0) {
+                    const auto it = row_to_slot.find(row_id);
+                    if (it != row_to_slot.end()) {
+                        const int32_t slot = it->second;
+                        lru_move_to_front(slot);
+                        std::memcpy(tok_out + (size_t) h * ROW_DIM,
+                                    lru_data.data() + (size_t) slot * ROW_DIM,
+                                    ROW_DIM * sizeof(float));
+                        ++batch_hits;
+                        continue;
+                    }
+                }
+
+                auto [mit, inserted] = miss_to_idx.emplace(row_id, (uint32_t) miss_rows.size());
+                if (inserted) {
+                    miss_rows.push_back(row_id);
+                } else {
+                    // Deduplicated in-batch hit: avoid duplicate disk read
+                    ++batch_hits;
+                }
+                pending.push_back({ i, h, mit->second });
+            }
         }
     }
-    return true;
+
+    const size_t n_miss = miss_rows.size();
+    if (n_miss > 0) {
+        // 2. Sort unique misses by ascending file offset for better NVMe locality / OS page-cache coalescing
+        std::vector<uint32_t> order(n_miss);
+        for (size_t k = 0; k < n_miss; ++k) {
+            order[k] = (uint32_t) k;
+        }
+        if (n_miss > 1) {
+            std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+                return miss_rows[a] < miss_rows[b];
+            });
+        }
+
+        std::vector<float>   miss_buf(n_miss * ROW_DIM);
+        std::vector<uint8_t> miss_ok(n_miss, 0);
+
+        // 3. Parallel positioned reads + FP8 E4M3 x UE8M0 dequantization (QD = io_threads on POSIX pread)
+        pool.parallel_for(n_miss, [&](size_t k) {
+            const uint32_t idx    = order[k];
+            const uint64_t row_id = miss_rows[idx];
+            if (read_and_dequant_uncached(row_id, miss_buf.data() + (size_t) idx * ROW_DIM)) {
+                miss_ok[idx] = 1;
+            }
+        });
+
+        // 4. Scatter gathered rows into destination buffer
+        for (const auto & p : pending) {
+            if (!miss_ok[p.miss_idx]) {
+                tok_ok[p.tok_idx] = 0;
+                continue;
+            }
+            std::memcpy(
+                e_buf + ((size_t) p.tok_idx * GATHER_DIM + (size_t) p.head_idx * ROW_DIM),
+                miss_buf.data() + (size_t) p.miss_idx * ROW_DIM,
+                ROW_DIM * sizeof(float));
+        }
+
+        // 5. Batch-insert unique fetched rows into the LRU cache under a single lock
+        if (max_cache_rows > 0) {
+            std::lock_guard<std::mutex> lock(cache_mtx);
+            const size_t start_k = (n_miss > max_cache_rows) ? (n_miss - max_cache_rows) : 0;
+            for (size_t k = start_k; k < n_miss; ++k) {
+                if (!miss_ok[k]) {
+                    continue;
+                }
+                const uint64_t row_id = miss_rows[k];
+                const auto it = row_to_slot.find(row_id);
+                if (it != row_to_slot.end()) {
+                    lru_move_to_front(it->second);
+                    continue;
+                }
+                const int32_t slot = lru_evict_or_alloc();
+                lru_nodes[slot].row_id = row_id;
+                std::memcpy(lru_data.data() + (size_t) slot * ROW_DIM,
+                            miss_buf.data() + k * ROW_DIM,
+                            ROW_DIM * sizeof(float));
+                row_to_slot.emplace(row_id, slot);
+            }
+        }
+    }
+
+    stat_hits.fetch_add(batch_hits, std::memory_order_relaxed);
+    stat_misses.fetch_add((uint64_t) n_miss, std::memory_order_relaxed);
+
+    for (uint32_t i = 0; i < n_tokens; ++i) {
+        if (tok_ok[i]) {
+            v_buf[i] = 1.0f;
+        } else {
+            v_buf[i] = 0.0f;
+            if (valid_flags[i]) {
+                std::memset(e_buf + (size_t) i * GATHER_DIM, 0, GATHER_DIM * sizeof(float));
+            }
+        }
+    }
 }
 
 //
@@ -1151,6 +1505,37 @@ bool llama_engram_graft::step_and_gather(
     return true;
 }
 
+void llama_engram_graft::gather_batch(
+        const std::vector<std::string> & windows,
+        float *                          e_buf,
+        float *                          v_buf) {
+    const uint32_t nt = (uint32_t) windows.size();
+    if (nt == 0 || !table.is_open()) {
+        return;
+    }
+
+    const int64_t t0 = debug_level > 0 ? ggml_time_us() : 0;
+
+    std::vector<int32_t> all_hids((size_t) nt * llama_engram_table_reader::NUM_HEADS, -1);
+    std::vector<uint8_t> valid_flags(nt, 0);
+
+    // Parallel donor BPE tokenization + 24-head hashing across all tokens in the ubatch
+    table.parallel_for(nt, [&](size_t i) {
+        if (windows[i].empty()) {
+            return;
+        }
+        if (hash_window(windows[i], nullptr, all_hids.data() + i * llama_engram_table_reader::NUM_HEADS)) {
+            valid_flags[i] = 1;
+        }
+    });
+
+    table.gather_batch(all_hids.data(), valid_flags.data(), nt, e_buf, v_buf);
+
+    if (debug_level > 0) {
+        last_gather_ms.store((float) (ggml_time_us() - t0) / 1000.0f, std::memory_order_relaxed);
+    }
+}
+
 ggml_tensor * llama_engram_graft::build_graph(
         ggml_context *  ctx0,
         ggml_tensor  *  h_resid,
@@ -1275,11 +1660,12 @@ void llama_engram_graft::log_debug_stats(
         const uint64_t tot_io = hits + misses;
         const double hit_pct  = tot_io > 0 ? (100.0 * (double) hits / (double) tot_io) : 0.0;
 
-        LLAMA_LOG_INFO("engram_debug: ubatch n_tok=%u active=%u (%.2f%%) mean_g=%.4f max_g=%.4f | total n=%" PRIu64 " active=%" PRIu64 " (%.2f%%) | cache hits=%" PRIu64 " misses=%" PRIu64 " (%.1f%%) | clean_l0_gate=%s\n",
-                n_tokens, b_active, b_pct, b_mean_g, b_max_g,
+        LLAMA_LOG_INFO("engram_debug: ubatch n_tok=%u active=%u (%.2f%%) mean_g=%.4f max_g=%.4f gather=%.2fms | total n=%" PRIu64 " active=%" PRIu64 " (%.2f%%) | cache hits=%" PRIu64 " misses=%" PRIu64 " (%.1f%%) | clean_l0_gate=%s scales_ram=%s\n",
+                n_tokens, b_active, b_pct, b_mean_g, b_max_g, last_gather_ms.load(std::memory_order_relaxed),
                 tot_tok, tot_act, t_pct,
                 hits, misses, hit_pct,
-                clean_l0_gate ? "ON" : "OFF");
+                clean_l0_gate ? "ON" : "OFF",
+                table.has_preloaded_scales() ? "ON" : "OFF");
     }
 }
 
@@ -1576,6 +1962,13 @@ void llama_model_set_engram_graft_alpha(
     if (model && model->engram_graft) {
         model->engram_graft->alpha = alpha;
     }
+}
+
+int32_t llama_model_engram_preload_scales(struct llama_model * model) {
+    if (!model || !model->engram_graft) {
+        return -1;
+    }
+    return model->engram_graft->table.preload_scales() ? 0 : -1;
 }
 
 bool llama_model_has_engram_graft(const struct llama_model * model) {

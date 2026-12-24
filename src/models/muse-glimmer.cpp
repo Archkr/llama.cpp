@@ -33,7 +33,7 @@ public:
         std::vector<float> e_buf((size_t) nt * (size_t) d_engram, 0.0f);
         std::vector<float> v_buf((size_t) nt, 0.0f);
 
-        if (ubatch->token && graft->alpha != 0.0f && graft->table.is_open()) {
+        if (ubatch->token && ubatch->pos && ubatch->seq_id && ubatch->n_seq_id && graft->alpha != 0.0f && graft->table.is_open()) {
             struct seq_state {
                 llama_engram_utf8_bridge bridge;
                 llama_pos                last_pos = -2;
@@ -46,7 +46,7 @@ public:
 
             for (uint32_t i = 0; i < nt; ++i) {
                 const bool is_embd = ubatch->is_mixed() && ubatch->type[i];
-                if (is_embd) {
+                if (is_embd || !ubatch->seq_id[i] || ubatch->n_seq_id[i] <= 0) {
                     v_buf[i] = 0.0f;
                     continue;
                 }
@@ -89,6 +89,10 @@ public:
     }
 
     bool can_reuse(const llm_graph_params & params) override {
+        // Refresh ephemeral per-batch KV cache context pointer before reuse (matches llm_graph_input_attn_kv_iswa)
+        const auto * mctx_iswa = static_cast<const llama_kv_cache_iswa_context *>(params.mctx);
+        this->kv_base = mctx_iswa ? mctx_iswa->get_base() : nullptr;
+
         if ((int64_t) params.ubatch.n_tokens != n_tokens) {
             return false;
         }

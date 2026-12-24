@@ -25,6 +25,7 @@
 #    endif
 #    include <windows.h>
 #else
+#    include <cerrno>
 #    include <fcntl.h>
 #    include <unistd.h>
 #endif
@@ -525,7 +526,13 @@ bool llama_engram_table_reader::read_at(uint64_t offset, void * dst, size_t nbyt
 #else
     while (remaining > 0) {
         ssize_t got = ::pread(file_fd, out, remaining, (off_t) cur_off);
-        if (got <= 0) {
+        if (got < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+        if (got == 0) {
             return false;
         }
         out       += (size_t) got;

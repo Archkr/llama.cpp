@@ -2,6 +2,7 @@
 
 #include "ggml.h"
 #include "llama-arch.h"
+#include "llama-engram-graft.h"
 #include "llama-graph.h"
 #include "llama-impl.h"
 #include "llama-batch.h"
@@ -2805,6 +2806,18 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         auto * t_embd    = cparams.embeddings       ? res->get_embd()     : nullptr;
         auto * t_h_nextn = cparams.embeddings_nextn ? res->get_h_nextn()  : nullptr;
 
+        // Optional Layer-1 Engram Graft live gate telemetry (only active when LLAMA_ENGRAM_DEBUG >= 1)
+        if (auto * t_engram_gate = res->get_engram_gate(); t_engram_gate != nullptr && model.engram_graft != nullptr) {
+            ggml_backend_t backend_gate = ggml_backend_sched_get_tensor_backend(sched.get(), t_engram_gate);
+            if (backend_gate != nullptr) {
+                const uint32_t nt = ubatch.n_tokens;
+                std::vector<float> g_vals(nt, 0.0f);
+                ggml_backend_tensor_get_async(backend_gate, t_engram_gate, g_vals.data(), 0, nt * sizeof(float));
+                ggml_backend_synchronize(backend_gate);
+                model.engram_graft->log_debug_stats(model.vocab, ubatch, g_vals.data(), nt, res->engram_clean_l0_gate);
+            }
+        }
+
         if (t_embd && res->get_embd_pooled()) {
             t_embd = res->get_embd_pooled();
         }
@@ -3319,6 +3332,10 @@ uint32_t llama_context::graph_max_nodes() const {
     // models with few tensors per layer (e.g. fused QKV)
     if (cparams.kv_quantized) {
         res += 16u*model.hparams.n_layer_all;
+    }
+
+    if (model.has_engram_graft()) {
+        res += 256u;
     }
 
     // every sampler builds n_outputs_max_per_seq chains, see llm_graph_context::build_sampling

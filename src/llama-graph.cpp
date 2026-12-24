@@ -905,6 +905,18 @@ void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
     }
 
     mctx->get_swa()->set_input_attn_mask(self_attn_mask_swa, ubatch, cparams.causal_attn);
+
+    if (const auto * mctx_l0 = mctx->get_engram_l0()) {
+        if (self_k_idxs_engram_l0 && self_k_idxs_engram_l0->buffer) {
+            mctx_l0->set_input_k_idxs(self_k_idxs_engram_l0, ubatch);
+            if (self_v_idxs_engram_l0 && self_v_idxs_engram_l0->buffer) {
+                mctx_l0->set_input_v_idxs(self_v_idxs_engram_l0, ubatch);
+            }
+        }
+        if (self_attn_mask_engram_l0.raw && self_attn_mask_engram_l0.raw->buffer) {
+            mctx_l0->set_input_attn_mask(self_attn_mask_engram_l0, ubatch, cparams.causal_attn);
+        }
+    }
 }
 
 bool llm_graph_input_attn_kv_iswa::can_reuse(const llm_graph_params & params) {
@@ -932,6 +944,15 @@ bool llm_graph_input_attn_kv_iswa::can_reuse(const llm_graph_params & params) {
 
     if (self_attn_mask_swa.raw && self_attn_mask_swa.raw->buffer) {
         res &= can_reuse_attn_mask(self_attn_mask_swa, mctx->get_swa(), params.ubatch, params.cparams);
+    }
+
+    if (const auto * mctx_l0 = mctx->get_engram_l0()) {
+        if (self_k_idxs_engram_l0 && self_k_idxs_engram_l0->buffer) {
+            res &= self_k_idxs_engram_l0->ne[0] == params.ubatch.n_tokens;
+        }
+        if (self_attn_mask_engram_l0.raw && self_attn_mask_engram_l0.raw->buffer) {
+            res &= can_reuse_attn_mask(self_attn_mask_engram_l0, mctx_l0, params.ubatch, params.cparams);
+        }
     }
 
     return res;
@@ -1632,6 +1653,8 @@ void llm_graph_result::reset() {
     t_embd_pooled = nullptr;
     t_embd_span   = nullptr;
     t_h_nextn     = nullptr;
+    t_engram_gate = nullptr;
+    engram_clean_l0_gate = false;
 
     t_layer_inp.resize(LLAMA_MAX_LAYERS + 1);
     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
@@ -1688,6 +1711,9 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
     }
     if (t_h_nextn != nullptr) {
         ggml_set_output(t_h_nextn);
+    }
+    if (t_engram_gate != nullptr) {
+        ggml_set_output(t_engram_gate);
     }
     {
         const auto & embeddings_layer_inp = params.cparams.embeddings_layer_inp;
@@ -1916,10 +1942,9 @@ ggml_tensor * llm_graph_context::get_input_scale(const ggml_tensor * w) const {
     return s;
 }
 
-ggml_tensor * llm_graph_context::build_lora_mm(
+ggml_tensor * llm_graph_context::build_base_mm(
           ggml_tensor * w,
           ggml_tensor * cur) const {
-    // a Hadamard-folded weight reads the transformed input; a LoRA delta lives in the primal basis and reads `cur`
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
     ggml_tensor * res = ggml_mul_mat_ext(ctx0, w, cur_mm, get_weight_scale(w), get_input_scale(w));
 
@@ -1928,6 +1953,15 @@ ggml_tensor * llm_graph_context::build_lora_mm(
     }
 
     prec_policy.apply(res, w);
+
+    return res;
+}
+
+ggml_tensor * llm_graph_context::build_lora_mm(
+          ggml_tensor * w,
+          ggml_tensor * cur) const {
+    // a Hadamard-folded weight reads the transformed input; a LoRA delta lives in the primal basis and reads `cur`
+    ggml_tensor * res = build_base_mm(w, cur);
 
     for (const auto & lora : *loras) {
         llama_adapter_lora_weight * lw = lora.first->get_weight(w);
@@ -3082,6 +3116,19 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
     return cur;
 }
 
+ggml_tensor * llm_graph_context::build_inp_embd_base(ggml_tensor * tok_embd, ggml_tensor * tokens) const {
+    ggml_tensor * cur = ggml_get_rows(ctx0, tok_embd, tokens);
+    if (hdmd) {
+        if (const auto it = hdmd->inv.find(tok_embd); it != hdmd->inv.end()) {
+            cur = llama_mul_mat_hadamard(ctx0, cur, it->second.rot);
+            if (it->second.signs) {
+                cur = ggml_mul(ctx0, cur, it->second.signs);
+            }
+        }
+    }
+    return cur;
+}
+
 ggml_tensor * llm_graph_context::build_inp_embd_state(llm_graph_input_embd_h * inp, int64_t n_embd_state) const {
     if (ubatch.data && !ubatch.data->embd_state_row.empty()) {
         GGML_ASSERT(h_nextn_src != nullptr && h_nextn_src->ne[0] == n_embd_state);
@@ -4114,6 +4161,73 @@ ggml_tensor * llm_graph_context::build_attn(
     return build_attn_iswa_impl(*this, inp, wo, wo_b, q_cur, k_cur, v_cur, kq_mask, kv_rows, sinks, v_mla, kq_scale, il, kq_b, nullptr);
 }
 
+ggml_tensor * llm_graph_context::build_attn_engram_l0(
+        llm_graph_input_attn_kv_iswa * inp,
+        ggml_tensor * q_cur,
+        ggml_tensor * k_cur,
+        ggml_tensor * v_cur,
+            float     kq_scale) const {
+    const int il = 0;
+
+    auto * k_rot = (!inp->self_k_rot_engram_l0.empty()) ? inp->self_k_rot_engram_l0[il] : nullptr;
+    auto * v_rot = (!inp->self_v_rot_engram_l0.empty()) ? inp->self_v_rot_engram_l0[il] : nullptr;
+
+    if (k_rot) {
+        q_cur = llama_mul_mat_hadamard(ctx0, q_cur, k_rot);
+        if (k_cur) {
+            k_cur = llama_mul_mat_hadamard(ctx0, k_cur, k_rot);
+        }
+    }
+    if (v_rot && v_cur) {
+        v_cur = llama_mul_mat_hadamard(ctx0, v_cur, v_rot);
+    }
+
+    const auto * mctx_l0 = inp->mctx->get_engram_l0();
+    GGML_ASSERT(mctx_l0 != nullptr);
+
+    build_attn_scale_kv_inputs(ctx0, mctx_l0, k_cur, v_cur, il);
+
+    ggml_build_forward_expand(gf, q_cur);
+    if (k_cur) {
+        ggml_build_forward_expand(gf, k_cur);
+    }
+    if (v_cur) {
+        ggml_build_forward_expand(gf, v_cur);
+    }
+
+    const bool use_kv_cur = cparams.training && k_cur && v_cur;
+    if (use_kv_cur) {
+        GGML_ASSERT(mctx_l0->get_n_kv() == n_tokens);
+    }
+
+    const bool store_kv = !use_kv_cur || hparams.n_layer_kv_from_start >= 0;
+
+    if (store_kv && k_cur) {
+        ggml_build_forward_expand(gf, mctx_l0->cpy_k(ctx0, k_cur, inp->self_k_idxs_engram_l0, il));
+    }
+    if (store_kv && v_cur) {
+        ggml_build_forward_expand(gf, mctx_l0->cpy_v(ctx0, v_cur, inp->self_v_idxs_engram_l0, il));
+    }
+
+    ggml_tensor * k = use_kv_cur ? k_cur : mctx_l0->get_k(ctx0, il);
+    ggml_tensor * v = use_kv_cur ? v_cur : mctx_l0->get_v(ctx0, il);
+
+    ggml_tensor * cur = build_attn_mha(
+            q_cur, k, v,
+            inp->self_attn_mask_engram_l0.raw,
+            inp->self_attn_mask_engram_l0.rows,
+            nullptr, nullptr, nullptr, nullptr, 0,
+            kq_scale, il,
+            mctx_l0->get_k_scale(il), mctx_l0->get_v_scale(il));
+    cb(cur, "kqv_out_engram_l0", il);
+
+    if (v_rot) {
+        cur = llama_mul_mat_hadamard(ctx0, cur, v_rot);
+    }
+
+    return cur;
+}
+
 ggml_tensor * llm_graph_context::build_attn(
         llm_graph_input_attn_k_iswa * inp,
         ggml_tensor * wo,
@@ -4345,6 +4459,16 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
 
     inp->self_k_rot_swa = mctx_cur->get_swa()->get_k_rot();
     inp->self_v_rot_swa = mctx_cur->get_swa()->get_v_rot();
+
+    if (const auto * mctx_l0 = mctx_cur->get_engram_l0()) {
+        inp->self_k_idxs_engram_l0 = mctx_l0->build_input_k_idxs(ctx0, ubatch);
+        inp->self_v_idxs_engram_l0 = mctx_l0->build_input_v_idxs(ctx0, ubatch);
+
+        inp->self_attn_mask_engram_l0 = build_attn_inp_attn_mask(ctx0, mctx_l0, ubatch, cparams);
+
+        inp->self_k_rot_engram_l0 = mctx_l0->get_k_rot();
+        inp->self_v_rot_engram_l0 = mctx_l0->get_v_rot();
+    }
 
     return (llm_graph_input_attn_kv_iswa *) res->add_input(std::move(inp));
 }

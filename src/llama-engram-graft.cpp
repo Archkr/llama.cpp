@@ -1,6 +1,7 @@
 #include "llama-engram-graft.h"
 
 #include "llama-arch.h"
+#include "llama-batch.h"
 #include "llama-impl.h"
 #include "llama-mmap.h"
 #include "llama-model-loader.h"
@@ -12,6 +13,7 @@
 #include <cctype>
 #include <cinttypes>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -1053,9 +1055,12 @@ void llama_engram_graft::load(
         table.open(path_table_or_dir, total_table_rows, cache_mb);
     }
 
-    LLAMA_LOG_INFO("%s: loaded Engram L%u graft '%s' (d_model=%u, d_engram=%u, tau=%.3f, gamma=%.6f, bias=%.6f, alpha=%.3f, buft=%s)\n",
+    const char * env_dbg = std::getenv("LLAMA_ENGRAM_DEBUG");
+    debug_level = (env_dbg && env_dbg[0] != '\0') ? std::atoi(env_dbg) : 0;
+
+    LLAMA_LOG_INFO("%s: loaded Engram L%u graft '%s' (d_model=%u, d_engram=%u, tau=%.3f, gamma=%.6f, bias=%.6f, alpha=%.3f, buft=%s, debug=%d)\n",
             __func__, insertion_layer, path_graft_gguf.c_str(), d_model, d_engram,
-            calibrated_tau, gamma_val, gate_bias_val, alpha, ggml_backend_buft_name(buft));
+            calibrated_tau, gamma_val, gate_bias_val, alpha, ggml_backend_buft_name(buft), debug_level);
 }
 
 bool llama_engram_graft::hash_window(
@@ -1147,14 +1152,20 @@ bool llama_engram_graft::step_and_gather(
 }
 
 ggml_tensor * llama_engram_graft::build_graph(
-        ggml_context * ctx0,
-        ggml_tensor  * h,
-        ggml_tensor  * e_t,
-        ggml_tensor  * v_mask) const {
+        ggml_context *  ctx0,
+        ggml_tensor  *  h_resid,
+        ggml_tensor  *  h_gate,
+        ggml_tensor  *  e_t,
+        ggml_tensor  *  v_mask,
+        ggml_tensor  ** out_g_tilde) const {
+    if (out_g_tilde) {
+        *out_g_tilde = nullptr;
+    }
     if (alpha == 0.0f) {
-        return h;
+        return h_resid;
     }
 
+    ggml_tensor * h_for_gate = h_gate ? h_gate : h_resid;
     const float inv_sqrt_d = 1.0f / std::sqrt((float) d_model);
 
     // e_n = rms_norm(e_t, norm_e, eps)
@@ -1164,9 +1175,9 @@ ggml_tensor * llama_engram_graft::build_graph(
     ggml_tensor * v_t = ggml_mul_mat(ctx0, w_val, e_n);
     ggml_tensor * k_t = ggml_mul_mat(ctx0, w_key, e_n);
 
-    // hn = rms_norm(h, norm_h, eps), kn = rms_norm(k_t, norm_k, eps)
-    ggml_tensor * hn = ggml_mul(ctx0, ggml_rms_norm(ctx0, h,   eps), norm_h);
-    ggml_tensor * kn = ggml_mul(ctx0, ggml_rms_norm(ctx0, k_t, eps), norm_k);
+    // hn = rms_norm(h_for_gate, norm_h, eps), kn = rms_norm(k_t, norm_k, eps)
+    ggml_tensor * hn = ggml_mul(ctx0, ggml_rms_norm(ctx0, h_for_gate, eps), norm_h);
+    ggml_tensor * kn = ggml_mul(ctx0, ggml_rms_norm(ctx0, k_t,        eps), norm_k);
 
     // z_t = sum(hn * kn, dim=-1) / sqrt(d_model) + gate_bias
     ggml_tensor * dot = ggml_sum_rows(ctx0, ggml_mul(ctx0, hn, kn));
@@ -1178,11 +1189,98 @@ ggml_tensor * llama_engram_graft::build_graph(
     ggml_tensor * g_pos   = ggml_clamp(ctx0, shifted, 0.0f, INFINITY);
     ggml_tensor * g_tilde = ggml_mul(ctx0, g_pos, v_mask);
 
-    // h_out = h + (alpha * gamma * g_tilde) * v_t
+    if (out_g_tilde) {
+        *out_g_tilde = g_tilde;
+    }
+
+    // h_out = h_resid + (alpha * gamma * g_tilde) * v_t
     ggml_tensor * g_scaled = ggml_scale(ctx0, g_tilde, alpha * gamma_val);
     ggml_tensor * delta    = ggml_mul(ctx0, v_t, g_scaled);
 
-    return ggml_add(ctx0, h, delta);
+    return ggml_add(ctx0, h_resid, delta);
+}
+
+void llama_engram_graft::log_debug_stats(
+        const llama_vocab  & vocab,
+        const llama_ubatch & ubatch,
+        const float        * g_vals,
+        uint32_t             n_tokens,
+        bool                 clean_l0_gate) const {
+    if (debug_level <= 0 || !g_vals || n_tokens == 0) {
+        return;
+    }
+
+    uint32_t b_active = 0;
+    double   b_sum_g  = 0.0;
+    float    b_max_g  = 0.0f;
+
+    for (uint32_t i = 0; i < n_tokens; ++i) {
+        const float g = g_vals[i];
+        if (g > 0.0f) {
+            ++b_active;
+            b_sum_g += (double) g;
+            if (g > b_max_g) {
+                b_max_g = g;
+            }
+            if (debug_level >= 2) {
+                std::string piece = "<embd>";
+                if (ubatch.token) {
+                    char buf[256];
+                    int32_t n = vocab.token_to_piece(ubatch.token[i], buf, (int32_t) sizeof(buf), 0, /*special=*/true);
+                    if (n > 0) {
+                        piece.assign(buf, (size_t) std::min<int32_t>(n, 64));
+                    } else {
+                        piece = format("<id=%d>", (int) ubatch.token[i]);
+                    }
+                    for (char & c : piece) {
+                        if (c == '\n') c = ' ';
+                        if (c == '\r') c = ' ';
+                    }
+                }
+                const int pos = ubatch.pos ? (int) ubatch.pos[i] : -1;
+                LLAMA_LOG_INFO("engram_debug: FIRE pos=%d tok=\"%s\" g_tilde=%.4f (sig=%.4f)\n",
+                        pos, piece.c_str(), g, g + calibrated_tau);
+            }
+        }
+    }
+
+    uint64_t tot_tok = 0;
+    uint64_t tot_act = 0;
+    bool should_log = false;
+    {
+        std::lock_guard<std::mutex> lock(debug_mtx);
+        dbg_n_tokens  += n_tokens;
+        dbg_n_active  += b_active;
+        dbg_sum_g     += b_sum_g;
+        if (b_max_g > dbg_max_g) {
+            dbg_max_g = b_max_g;
+        }
+        dbg_since_log += n_tokens;
+        tot_tok = dbg_n_tokens;
+        tot_act = dbg_n_active;
+
+        // Always log prefill ubatches, early decode steps (so short tests always print), and every 64 decode tokens
+        if (n_tokens > 1 || tot_tok <= 32 || dbg_since_log >= 64 || (debug_level >= 2 && b_active > 0)) {
+            should_log = true;
+            dbg_since_log = 0;
+        }
+    }
+
+    if (should_log) {
+        const double b_pct    = 100.0 * (double) b_active / (double) n_tokens;
+        const double b_mean_g = b_sum_g / (double) n_tokens;
+        const double t_pct    = tot_tok > 0 ? (100.0 * (double) tot_act / (double) tot_tok) : 0.0;
+        const uint64_t hits   = table.cache_hits();
+        const uint64_t misses = table.cache_misses();
+        const uint64_t tot_io = hits + misses;
+        const double hit_pct  = tot_io > 0 ? (100.0 * (double) hits / (double) tot_io) : 0.0;
+
+        LLAMA_LOG_INFO("engram_debug: ubatch n_tok=%u active=%u (%.2f%%) mean_g=%.4f max_g=%.4f | total n=%" PRIu64 " active=%" PRIu64 " (%.2f%%) | cache hits=%" PRIu64 " misses=%" PRIu64 " (%.1f%%) | clean_l0_gate=%s\n",
+                n_tokens, b_active, b_pct, b_mean_g, b_max_g,
+                tot_tok, tot_act, t_pct,
+                hits, misses, hit_pct,
+                clean_l0_gate ? "ON" : "OFF");
+    }
 }
 
 void llama_engram_graft::compute_layer1_cpu(
@@ -1414,7 +1512,7 @@ void llama_engram_graft_debug_compute_layer1(
             ggml_set_input(t_e);
             ggml_set_input(t_v);
 
-            ggml_tensor * t_out = h->graft.build_graph(ctx0, t_h, t_e, t_v);
+            ggml_tensor * t_out = h->graft.build_graph(ctx0, t_h, t_h, t_e, t_v);
             ggml_set_output(t_out);
 
             ggml_cgraph * gf = ggml_new_graph(ctx0);

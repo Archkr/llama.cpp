@@ -1,11 +1,42 @@
 #include "models.h"
+#include "llama-adapter.h"
 #include "llama-engram-graft.h"
+#include "llama-impl.h"
 #include "llama-kv-cache-iswa.h"
 
 #include <unordered_map>
 #include <vector>
 
 namespace {
+
+static bool has_active_lora_on(const llama_adapter_loras * loras, ggml_tensor * w) {
+    if (!loras || !w) {
+        return false;
+    }
+    for (const auto & lora : *loras) {
+        if (lora.second != 0.0f && lora.first->get_weight(w) != nullptr) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool has_engram_l0_lora(const llama_model & model, const llama_adapter_loras * loras) {
+    if (!loras || loras->empty() || model.layers.empty()) {
+        return false;
+    }
+    const auto & l0 = model.layers[0];
+    return has_active_lora_on(loras, model.tok_embd) ||
+           has_active_lora_on(loras, l0.wqkv)        ||
+           has_active_lora_on(loras, l0.wq)          ||
+           has_active_lora_on(loras, l0.wk)          ||
+           has_active_lora_on(loras, l0.wv)          ||
+           has_active_lora_on(loras, l0.wqkv_gate)   ||
+           has_active_lora_on(loras, l0.wo)          ||
+           has_active_lora_on(loras, l0.ffn_up)      ||
+           has_active_lora_on(loras, l0.ffn_gate)    ||
+           has_active_lora_on(loras, l0.ffn_down);
+}
 
 // CPU-side input builder for the Layer-1 Sparse Engram Graft:
 // reconstructs each sequence's causal UTF-8 suffix window from the base KV cache,
@@ -17,11 +48,15 @@ public:
             llama_engram_graft *             graft,
             const llama_kv_cache_context *   kv_base,
             int64_t                          n_tokens,
-            float                            built_alpha) :
+            float                            built_alpha,
+            bool                             built_clean_l0_gate,
+            int                              built_debug_level) :
         graft(graft),
         kv_base(kv_base),
         n_tokens(n_tokens),
-        built_alpha(built_alpha) {}
+        built_alpha(built_alpha),
+        built_clean_l0_gate(built_clean_l0_gate),
+        built_debug_level(built_debug_level) {}
 
     void set_input(const llama_ubatch * ubatch) override {
         if (!t_engram || !t_valid) {
@@ -100,7 +135,16 @@ public:
         if (g != graft) {
             return false;
         }
-        if (!g || g->alpha != built_alpha) {
+        if (!g || g->alpha != built_alpha || g->debug_level != built_debug_level) {
+            return false;
+        }
+        const bool cur_clean_l0_gate =
+            g->alpha != 0.0f &&
+            g->insertion_layer == 1 &&
+            mctx_iswa != nullptr &&
+            mctx_iswa->get_engram_l0() != nullptr &&
+            has_engram_l0_lora(*params.model, params.loras);
+        if (cur_clean_l0_gate != built_clean_l0_gate) {
             return false;
         }
         return true;
@@ -114,6 +158,8 @@ private:
     const llama_kv_cache_context * kv_base;
     int64_t                        n_tokens;
     float                          built_alpha;
+    bool                           built_clean_l0_gate;
+    int                            built_debug_level;
 };
 
 } // namespace
@@ -196,12 +242,22 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
     llama_engram_graft * engram_graft = model.engram_graft.get();
     ggml_tensor * engram_rows  = nullptr;
     ggml_tensor * engram_valid = nullptr;
+    bool use_clean_l0_gate = false;
+    ggml_tensor * inpL_clean = nullptr;
+    ggml_tensor * h_clean_l0 = nullptr;
     if (engram_graft != nullptr) {
         const auto * mctx_iswa = static_cast<const llama_kv_cache_iswa_context *>(mctx);
         const auto * kv_base   = mctx_iswa ? mctx_iswa->get_base() : nullptr;
 
+        use_clean_l0_gate =
+            engram_graft->alpha != 0.0f &&
+            engram_graft->insertion_layer == 1 &&
+            mctx_iswa != nullptr &&
+            mctx_iswa->get_engram_l0() != nullptr &&
+            has_engram_l0_lora(model, loras);
+
         auto inp_engram = std::make_unique<llm_graph_input_engram_graft>(
-                engram_graft, kv_base, n_tokens, engram_graft->alpha);
+                engram_graft, kv_base, n_tokens, engram_graft->alpha, use_clean_l0_gate, engram_graft->debug_level);
 
         if (engram_graft->alpha != 0.0f) {
             engram_rows = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, engram_graft->d_engram, n_tokens);
@@ -216,13 +272,88 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
             inp_engram->t_valid  = engram_valid;
         }
         res->add_input(std::move(inp_engram));
+
+        if (use_clean_l0_gate) {
+            if (!engram_graft->logged_clean_l0_gate.exchange(true, std::memory_order_relaxed)) {
+                LLAMA_LOG_INFO("engram_graft: Layer-0 LoRA detected -> enabling dual-stream clean Layer-0 gate (100%% Layer-0 LoRA + exact base gate)\n");
+            }
+            res->engram_clean_l0_gate = true;
+
+            if (has_active_lora_on(loras, model.tok_embd) && res->t_inp_tokens != nullptr && ubatch.token != nullptr) {
+                ggml_tensor * embd_clean = build_inp_embd_base(model.tok_embd, res->t_inp_tokens);
+                inpL_clean = build_norm(embd_clean, nullptr, nullptr, LLM_NORM_RMS, -1);
+            } else {
+                inpL_clean = inpL;
+            }
+        }
     }
 
     const float kq_scale = 1.0f / sqrtf(float(n_embd_head));
 
     for (int il = 0; il < n_layer; ++il) {
+        // Dual-stream clean Layer-0 shadow pass (no LoRA) strictly to feed the Engram sparse gate at Layer 1,
+        // so the main stream keeps 100% of Layer-0 LoRA while the gate sees the exact base Muse Layer-0 hidden state.
+        if (il == 0 && use_clean_l0_gate && inpL_clean != nullptr) {
+            const auto & l0 = model.layers[0];
+            ggml_tensor * inpSA_c = inpL_clean;
+
+            ggml_tensor * cur_c = build_norm(inpL_clean, l0.attn_norm, NULL, LLM_NORM_RMS, 0);
+            ggml_tensor * attn_inp_c = cur_c;
+
+            ggml_tensor * Qcur_c = nullptr;
+            ggml_tensor * Kcur_c = nullptr;
+            ggml_tensor * Vcur_c = nullptr;
+            if (l0.wqkv) {
+                ggml_tensor * qkv_c = build_base_mm(l0.wqkv, cur_c);
+                const int64_t n_embd_q = n_embd_head * n_head;
+                const int64_t n_embd_k = n_embd_head * n_head_kv;
+                Qcur_c = ggml_view_3d(ctx0, qkv_c, n_embd_head, n_head,    n_tokens,
+                        ggml_row_size(qkv_c->type, n_embd_head), qkv_c->nb[1], 0);
+                Kcur_c = ggml_view_3d(ctx0, qkv_c, n_embd_head, n_head_kv, n_tokens,
+                        ggml_row_size(qkv_c->type, n_embd_head), qkv_c->nb[1], ggml_row_size(qkv_c->type, n_embd_q));
+                Vcur_c = ggml_view_3d(ctx0, qkv_c, n_embd_head, n_head_kv, n_tokens,
+                        ggml_row_size(qkv_c->type, n_embd_head), qkv_c->nb[1], ggml_row_size(qkv_c->type, n_embd_q + n_embd_k));
+            } else {
+                Qcur_c = ggml_reshape_3d(ctx0, build_base_mm(l0.wq, cur_c), n_embd_head, n_head,    n_tokens);
+                Kcur_c = ggml_reshape_3d(ctx0, build_base_mm(l0.wk, cur_c), n_embd_head, n_head_kv, n_tokens);
+                Vcur_c = ggml_reshape_3d(ctx0, build_base_mm(l0.wv, cur_c), n_embd_head, n_head_kv, n_tokens);
+            }
+
+            Qcur_c = build_norm(Qcur_c, l0.attn_q_norm, NULL, LLM_NORM_RMS, 0);
+            Kcur_c = build_norm(Kcur_c, l0.attn_k_norm, NULL, LLM_NORM_RMS, 0);
+
+            Qcur_c = build_rope(Qcur_c, inp_pos, 0);
+            Kcur_c = build_rope(Kcur_c, inp_pos, 0);
+
+            cur_c = build_attn_engram_l0(inp_attn, Qcur_c, Kcur_c, Vcur_c, kq_scale);
+
+            ggml_tensor * gate_c = build_base_mm(l0.wqkv_gate, attn_inp_c);
+            gate_c = ggml_sigmoid(ctx0, gate_c);
+            cur_c  = ggml_mul(ctx0, cur_c, gate_c);
+            cur_c  = build_base_mm(l0.wo, cur_c);
+
+            cur_c = ggml_rms_norm(ctx0, cur_c, post_norm_eps);
+            cur_c = ggml_mul(ctx0, cur_c, l0.attn_post_norm);
+            ggml_tensor * ffn_inp_c = ggml_add(ctx0, cur_c, inpSA_c);
+
+            cur_c = build_norm(ffn_inp_c, l0.ffn_norm, NULL, LLM_NORM_RMS, 0);
+            ggml_tensor * ffn_up_c   = build_base_mm(l0.ffn_up,   cur_c);
+            ggml_tensor * ffn_gate_c = build_base_mm(l0.ffn_gate, cur_c);
+            cur_c = ggml_swiglu_split(ctx0, ffn_gate_c, ffn_up_c);
+            cur_c = build_base_mm(l0.ffn_down, cur_c);
+
+            cur_c = ggml_rms_norm(ctx0, cur_c, post_norm_eps);
+            cur_c = ggml_mul(ctx0, cur_c, l0.ffn_post_norm);
+            h_clean_l0 = ggml_add(ctx0, cur_c, ffn_inp_c);
+            cb(h_clean_l0, "l_out_engram_clean", 0);
+        }
+
         if (engram_graft != nullptr && engram_rows != nullptr && il == (int) engram_graft->insertion_layer) {
-            inpL = engram_graft->build_graph(ctx0, inpL, engram_rows, engram_valid);
+            ggml_tensor * g_tilde_out = nullptr;
+            inpL = engram_graft->build_graph(ctx0, inpL, h_clean_l0 ? h_clean_l0 : inpL, engram_rows, engram_valid, &g_tilde_out);
+            if (engram_graft->debug_level > 0 && g_tilde_out != nullptr) {
+                res->t_engram_gate = g_tilde_out;
+            }
             cb(inpL, "engram_graft_out", il);
         }
 

@@ -15,6 +15,7 @@
 #include <vector>
 
 struct llama_model;
+struct llama_ubatch;
 
 //
 // RFC 3629 causal byte-to-UTF-8 suffix window with incomplete-codepoint holdback.
@@ -157,6 +158,17 @@ struct llama_engram_graft {
     // Layer-1 FP8 table reader (optional if only running tokenizer/hash parity tests)
     llama_engram_table_reader table;
 
+    // Debug telemetry (LLAMA_ENGRAM_DEBUG=1: periodic gate/cache summary; =2: also log each firing token)
+    int debug_level = 0;
+    mutable std::atomic<bool> logged_clean_l0_gate{false};
+
+    mutable std::mutex debug_mtx;
+    mutable uint64_t   dbg_n_tokens  = 0;
+    mutable uint64_t   dbg_n_active  = 0;
+    mutable double     dbg_sum_g     = 0.0;
+    mutable float      dbg_max_g     = 0.0f;
+    mutable uint64_t   dbg_since_log = 0;
+
     // Adapter weight tensors placed on target layer's backend buffer (GPU or CPU)
     ggml_context_ptr        ctx;
     ggml_backend_buffer_ptr buf;
@@ -203,14 +215,26 @@ struct llama_engram_graft {
         int32_t *                  hids_out      = nullptr);
 
     // Build Layer-1 residual injection graph nodes:
-    //   h:      [d_model, n_tokens]
-    //   e_t:    [d_engram, n_tokens] (F32 input tensor gathered on CPU)
-    //   v_mask: [1, n_tokens]        (F32 input tensor, 0.0f or 1.0f)
+    //   h_resid: [d_model, n_tokens] (residual stream to update; may include Layer-0 LoRA)
+    //   h_gate:  [d_model, n_tokens] (clean hidden state driving the sparse gate; defaults to h_resid if nullptr)
+    //   e_t:     [d_engram, n_tokens] (F32 input tensor gathered on CPU)
+    //   v_mask:  [1, n_tokens]        (F32 input tensor, 0.0f or 1.0f)
+    //   out_g_tilde: optional output pointer receiving the [1, n_tokens] g_tilde tensor (for LLAMA_ENGRAM_DEBUG)
     ggml_tensor * build_graph(
-        ggml_context * ctx0,
-        ggml_tensor  * h,
-        ggml_tensor  * e_t,
-        ggml_tensor  * v_mask) const;
+        ggml_context *  ctx0,
+        ggml_tensor  *  h_resid,
+        ggml_tensor  *  h_gate,
+        ggml_tensor  *  e_t,
+        ggml_tensor  *  v_mask,
+        ggml_tensor  ** out_g_tilde = nullptr) const;
+
+    // Log live gate & RowCache telemetry when LLAMA_ENGRAM_DEBUG >= 1
+    void log_debug_stats(
+        const llama_vocab  & vocab,
+        const llama_ubatch & ubatch,
+        const float        * g_vals,
+        uint32_t             n_tokens,
+        bool                 clean_l0_gate) const;
 
     // Reference CPU implementation of the Layer-1 adapter math (for Python-vs-C++ parity tests; requires keep_host_weights=true).
     void compute_layer1_cpu(

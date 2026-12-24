@@ -597,15 +597,21 @@ public:
     ggml_tensor * self_v_idxs     = nullptr; // I64 [n_batch] or [n_batch*n_embd_v_gqa]
     ggml_tensor * self_k_idxs_swa = nullptr; // I64 [n_batch]
     ggml_tensor * self_v_idxs_swa = nullptr; // I64 [n_batch] or [n_batch*n_embd_v_gqa]
+    ggml_tensor * self_k_idxs_engram_l0 = nullptr; // I64 [n_batch]
+    ggml_tensor * self_v_idxs_engram_l0 = nullptr; // I64 [n_batch] or [n_batch*n_embd_v_gqa]
 
     llm_attn_mask self_attn_mask;
     llm_attn_mask self_attn_mask_swa;
+    llm_attn_mask self_attn_mask_engram_l0;
 
     std::vector<ggml_tensor *> self_k_rot;
     std::vector<ggml_tensor *> self_v_rot;
 
     std::vector<ggml_tensor *> self_k_rot_swa;
     std::vector<ggml_tensor *> self_v_rot_swa;
+
+    std::vector<ggml_tensor *> self_k_rot_engram_l0;
+    std::vector<ggml_tensor *> self_v_rot_engram_l0;
 
     const llama_hparams hparams;
     const llama_cparams cparams;
@@ -1034,6 +1040,7 @@ public:
     ggml_tensor * get_embd_pooled() const { return t_embd_pooled; }
     ggml_tensor * get_embd_span()   const { return t_embd_span; }
     ggml_tensor * get_h_nextn()     const { return t_h_nextn; }
+    ggml_tensor * get_engram_gate() const { return t_engram_gate; }
 
     ggml_tensor * get_layer_inp(int il) const { return t_layer_inp[il]; }
 
@@ -1076,6 +1083,8 @@ public:
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_embd_span   = nullptr; // [n_embd_out or 1, n_pooled], one row per span
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
+    ggml_tensor * t_engram_gate = nullptr; // [1, n_tokens] optional Layer-1 Engram g_tilde output (LLAMA_ENGRAM_DEBUG)
+    bool          engram_clean_l0_gate = false;
 
     std::vector<ggml_tensor *> t_layer_inp;
 
@@ -1237,6 +1246,11 @@ struct llm_graph_context {
               ggml_tensor * w,
               ggml_tensor * cur) const;
 
+    // do mat_mul without applying LoRA (used for clean Layer-0 shadow gate in Engram Graft)
+    ggml_tensor * build_base_mm(
+              ggml_tensor * w,
+              ggml_tensor * cur) const;
+
     // do mat_mul_id, while optionally apply lora and the weight scale
     // if slots is set, the experts are selected by slots instead of ids, from the MoE cache of layer il if cached (see llama_moe_cache::build_lookup)
     ggml_tensor * build_lora_mm_id(
@@ -1351,6 +1365,9 @@ struct llm_graph_context {
 
     // tok_scale: applied to token rows only
     ggml_tensor * build_inp_embd(ggml_tensor * tok_embd, float tok_scale = 1.0f) const;
+
+    // base token embedding lookup without LoRA (for Engram clean Layer-0 gate when tok_embd has LoRA)
+    ggml_tensor * build_inp_embd_base(ggml_tensor * tok_embd, ggml_tensor * tokens) const;
 
     // the state input of an MTP graph: rows of the h_nextn device buffer of ctx_state_src (see llama_set_ctx_state_src()),
     // or uploaded from ubatch.embd_state
@@ -1492,6 +1509,14 @@ struct llm_graph_context {
             ggml_tensor * v_mla, // [n_embd_head_v_mla, n_embd_head_v, n_head_v]
                   float   kq_scale,
                     int   il) const;
+
+    // shadow Layer-0 attention against kv_engram_l0 (no LoRA) for exact Engram sparse gate calibration
+    ggml_tensor * build_attn_engram_l0(
+            llm_graph_input_attn_kv_iswa * inp,
+            ggml_tensor * q_cur, // [n_embd_head_q, n_head_q, n_tokens]
+            ggml_tensor * k_cur, // [n_embd_head_k, n_head_k, n_tokens]
+            ggml_tensor * v_cur, // [n_embd_head_v, n_head_v, n_tokens]
+                  float   kq_scale) const;
 
     llm_graph_input_attn_k_iswa * build_attn_inp_k_iswa() const;
 
